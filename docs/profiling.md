@@ -53,7 +53,7 @@ Multiple text fields contain leading spaces that break grouping and joins:
 * `Fish` (e.g., `' Mackerel'` (52), `' Cod'` (44), `' Salmon'` (39), `' Carp'` (14))
 
 ### 4. Inconsistent `Order Date` Formats
-`Order Date` mixes multiple date/timestamp formats in the same column (e.g., `'2024-01-01 17:30'` and `'01/01/2024'`), preventing direct date casting.
+`Order Date` mixes multiple date/timestamp formats in the same column (e.g., `'2024-01-01 17:30'` and `'01/01/2024'` and `'20 Dec 2024'`), preventing direct date casting.
 
 ### 5. Currency Symbols in `Unit Price`
 `Unit Price` mixes plain numeric strings (e.g., `'10.00'`) with currency-prefixed strings (e.g., `'£8.00'`, `'£12.00'`, `'£18.00'`), causing `TRY_CAST(... AS DOUBLE)` to fail.
@@ -106,7 +106,7 @@ While repeated `Order ID`s are largely legitimate multi-item orders (9,631 disti
 * **Preserving Historical Transaction Prices:** Even though `Fish Price` tracks historical pricing (`valid_from` / `valid_to`), keeping `unit_price` on `Order Line` preserves the exact price charged at the time of sale and allows cross-validation against `price_list.json` using `order_date BETWEEN valid_from AND valid_to`.
 * Model can be found in schema.md
 
-### SCHEMA Decisions
+### RAW-SCHEMA Decisions
 Why This Satisfies 3NF
 * 1NF (Atomic values, no repeating groups): Multi-item orders are split into ORDERS (header) and ORDER_LINE (items), and each column holds a single typed value (no £ signs, % strings, or mixed date formats).
 * 2NF (No partial dependencies): Attributes that depend only on the fish (category, origin, unit, msc_certified), store (area, postcode_district, opened_on), or customer (email, phone, delivery_address, postcode) are moved out of ORDER_LINE into their own tables.
@@ -115,7 +115,132 @@ Why This Satisfies 3NF
     * unit_price stays on ORDER_LINE to record the exact price charged at checkout, while FISH_PRICE manages the official price schedule over time.
     * ORDERS is named plural to avoid clashing with the SQL ORDER keyword.
 
-### old notes ignore below here ----------------------------------------------------------
+## Data Profiling: `customer_reviews.jsonl`
+
+### Dataset Overview
+* **Source:** `data/raw/customer_reviews.jsonl` (newline-delimited JSON)
+* **Total Rows:** 1,800 (1,800 unique `review_id`s, 0 exact duplicates)
+* **Total Fields:** 10 (including nested `photo` struct)
+* **Date Range:** `2024-01-01 08:15:00` to `2025-12-31 19:25:00` (1,798 distinct timestamps)
+
+### Field Summary
+
+| Field | DuckDB Type | Non-Null / Nulls | Key Findings |
+|---|---|---|---|
+| `review_id` | `VARCHAR` | 1,800 / 0 (0.00%) | 1,800 exact distinct — clean primary key |
+| `posted_at` | `TIMESTAMP` | 1,800 / 0 (0.00%) | 1,798 distinct timestamps; 2024-01-01 to 2025-12-31 |
+| `customer_name` | `VARCHAR` | 1,800 / 0 (0.00%) | 619 exact distinct (namesakes exist vs. 674 `customer_ref`s) |
+| `customer_ref` | `VARCHAR` | 1,800 / 0 (0.00%) | 674 exact distinct; **1,798 / 1,800 (99.89%)** match sales email SHA-256 hashes |
+| `fish` | `VARCHAR` | 1,654 / 146 (8.11%) | 10 distinct values; 100% of non-null rows match `fish_catalogue.json` verbatim |
+| `rating` | `BIGINT` | 1,800 / 0 (0.00%) | Valid 1–5 scale: 1 (`6`), 2 (`115`), 3 (`505`), 4 (`721`), 5 (`453`) |
+| `title` | `VARCHAR` | 1,800 / 0 (0.00%) | 11 clean distinct strings, no typos or casing issues |
+| `text` | `VARCHAR` | 1,800 / 0 (0.00%) | Free-text body (retained in Silver for optional sentiment scoring) |
+| `likes` | `BIGINT` | 1,800 / 0 (0.00%) | Range `0`–`334`, 0 negative values |
+| `photo` | `STRUCT` | 570 / 1,230 (68.33%) | `file`, `tags[]`, `width`, `height`; 0 missing files, 0 invalid dimensions |
+
+### Verified Patterns & Minor Findings
+* **No dirty values or duplicates:** Unlike `fish_market_sales.csv`, there are 0 duplicate rows, 0 malformed fish names, 0 negative likes, and 0 corrupt photo structs.
+* **Null `fish` (146 rows / 8.11%):** Expected general reviews where the customer did not pick a specific fish. Map to `dim_fish.fish_key = -1` (Unknown) in Gold.
+* **Unmatched `customer_ref` (2 rows / 0.11%):** Does not match any hashed non-null email in `fish_market_sales.csv` (likely customers whose sales email is `NULL` or absent from the sales export). Map to `dim_customer.customer_key = -1` (Unknown) in Gold.
+
+## Customer Identity Resolution
+
+### Normalisation Rules
+* **`norm_email`:** `trim` → `lower` → empty string to `NULL` (0 malformed emails).
+* **`norm_phone`:** strip non-digits; convert UK prefixes `0044` (14 digits) or `44` (12 digits) to leading `0` (0 non-11-digit phones).
+* **`norm_name`:** `trim` → collapse repeated whitespace → `lower`.
+* **`norm_postcode`:** strip all whitespace → `upper`.
+
+### Impact of Normalisation (16,904 Deduplicated Rows)
+
+| Field | Raw Distinct | Normalised Distinct | Variants Removed |
+|---|---:|---:|---:|
+| `Email` | 899 | 899 | 0 |
+| `Phone` | 1,350 | 899 | 451 |
+| `Customer Name` | 1,103 | 815 | 288 |
+| `Postcode` | 1,446 | 901 | 545 |
+| `Delivery Address` | — | 772 | — |
+
+> **Address collision note:** `norm_postcodes` (901) exceeds `clean_addresses` (772) because the same street line is reused across multiple London postcode districts (e.g., `67 Oyster Court, London` appears with `E143DF`, `EC32YY`, `EC39AB`, and `N51UN`). Street address must always be paired with postcode.
+
+### Proposed `customer_id` Waterfall Rule
+1. **`norm_email`**, if present.
+2. **Phone-to-email bridge:** if `norm_email` is `NULL` and `norm_phone` maps uniquely to exactly 1 `norm_email`, inherit that email.
+3. **Unbridged `norm_phone`**, if present (0 rows in current data).
+4. **Name + postcode bridge:** if email and phone are `NULL`, and `(norm_name, norm_postcode)` maps uniquely to exactly 1 `norm_email`, inherit that email (otherwise keep as a composite `name|postcode` ID).
+5. **Unknown (`dim_customer.customer_key = -1`)** when email, phone, and postcode are all `NULL` (never match on name alone).
+
+### Results & Ambiguous Rows
+
+A naive row-by-row `COALESCE` rule produces **1,234** customers (splitting 330 existing customers when email is blank). Applying the bridged waterfall resolves **899 distinct customers** with zero email↔phone or `(name, postcode)` collisions:
+
+| Resolution Tier | Rows | % of Rows | Distinct IDs | Handling |
+|---|---:|---:|---:|---|
+| 1. Direct `norm_email` | 16,398 | 97.01% | 899 | Resolved |
+| 2. Bridged via `norm_phone` | 493 | 2.92% | (330 of 899) | Resolved |
+| 3. Unbridged `norm_phone` | 0 | 0.00% | 0 | — |
+| 4. Bridged via `(norm_name, norm_postcode)` | 5 | 0.03% | (5 of 899) | Resolved (`FM-002317`, `FM-007797`, `FM-003368`, `FM-004523`, `FM-007411`) |
+| 5. Unresolved (Walk-in, no email/phone/postcode) | 8 | 0.05% | 0 (`-1`) | Map to Unknown sentinel (`-1`) |
+
+* **Namesakes verified:** At least **84** customers share a name (`899` emails vs. `815` distinct `norm_name`s). Four names are shared by 3 distinct customers each (`ben brown`, `lucas ali`, `nadia lewis`, `noah williams`).
+* **Ambiguous rows (8 Walk-in rows / 0.05%):**
+  * **Hard collision (1 row):** `FM-001809` (`Mohammed Wilson`) matches **2** email-anchored customers (`mohammed.wilson234@example.com`, `mohammed.wilson689@example.com`).
+  * **Unsafe single-name matches (7 rows):** `FM-005212` (`Freya Davies`), `FM-002667` (`Hannah Wilson`), `FM-001600` (`Ivy Brown`), `FM-000040` (`Ivy Evans`), `FM-004207` (`Nadia Ahmed`), `FM-004678` (`Priya Hughes`), and `FM-002664` (`Rosa Baker`) each happen to match 1 email-anchored customer by name, but are routed to `customer_key = -1` (Unknown) rather than risking false merges on future namesakes.
+
+## Dimension History & Slowly Changing Dimensions (SCD)
+
+Only **`dim_customer`** and **`dim_fish`** require historical tracking (**SCD Type 2**). The remaining dimensions do not carry meaningful historical state in this dataset and remain Type 0 or Type 1.
+
+### SCD Decision Matrix
+
+| Dimension | Attribute(s) | SCD Type | Rationale |
+|---|---|---|---|
+| **`dim_customer`** | `delivery_address`, `postcode` | **Type 2** | `DATA_DICTIONARY.md` specifies these as the address *at the time of the order*. Overwriting them (Type 1) would reassign past orders to a customer's new neighbourhood and distort regional or delivery analysis. |
+| **`dim_customer`** | `name`, `email`, `phone` *(typos/normalisation)* | **Type 1** | Standardising whitespace/casing or fixing a misspelled name should not split a customer's history into separate versions. |
+| **`dim_fish`** | `list_price_gbp` | **Type 2** | `price_list.json` contains **19 historical rows across 10 fish** (7 species changed once, Salmon changed twice, Tuna and Marlin stayed at £100). Overwriting prices (Type 1) would break historical comparisons between checkout `unit_price_gbp` and the official list price on that date. |
+| **`dim_fish`** | `name`, `category`, `origin`, `unit`, `msc_certified` | **Type 1** *(Type 2 if `msc_certified` ever changes)* | Static reference metadata from `fish_catalogue.json`; fix typos in place. If sustainability certification ever changes in future, switch `msc_certified` to Type 2 so historical MSC revenue share stays accurate. |
+| **`dim_store`** | `store_name`, `area`, `postcode_district`, `opened_on` | **Type 1** | 3 fixed stores (`S01`–`S03`) with no history file; minor renames or corrections overwrite in place. |
+| **`dim_channel`** | `channel` | **Type 1** | Small conformed enum (`Walk-in`, `Online`, `Phone`). |
+| **`dim_payment_method`** | `payment_method` | **Type 1** | Small conformed enum (`Card`, `Cash`, `Invoice`). |
+| **`dim_date`** | All calendar columns | **Type 0 (Static)** | Calendar attributes for `2024-01-01` to `2025-12-31` (731 days, including leap day in 2024) never change. |
+
+### Key Edge Cases for SCD Type 2
+
+* **`dim_customer` — ignore `NULL` addresses:** Walk-in orders always have `NULL` for `delivery_address` and `postcode`. Do not trigger a new Type 2 row when an online customer makes an in-store purchase, or you will generate spurious "moved to `NULL`" history rows.
+* **`dim_customer` — prevent `fact_reviews` fan-out:** Because a customer can have multiple `customer_key` rows sharing the same `email_sha256`, `fact_reviews` must join on date (`posted_at::DATE BETWEEN valid_from AND COALESCE(valid_to, DATE '9999-12-31')`) or explicitly filter to `is_current = true`. Joining on `email_sha256` alone duplicates reviews for customers who moved.
+* **`dim_fish` — keep `fact_sales.unit_price_gbp` alongside `list_price_gbp`:** `fact_sales.unit_price_gbp` records what the till *actually charged*, while `dim_fish.list_price_gbp` records what `price_list.json` *said it should cost* on that date. Keeping both enables price-discrepancy auditing.
+
+### Example: Carp (`F05`) Price Change on 6 July 2024 in `dim_fish`
+
+Using the dates and prices from `price_list.json` (`fish_key` integers below are **illustrative** surrogate keys; `category`, `origin`, `unit`, and `msc_certified` from `fish_catalogue.json` are copied identically onto both rows):
+
+**Before the price change (as of `2024-07-05`):**
+
+| `fish_key` | `fish_id` | `name` | `list_price_gbp` | `valid_from` | `valid_to` | `is_current` |
+|---:|---|---|---:|---|---|---|
+| `5` | `F05` | `Carp` | `35.00` | `2024-01-01` | `NULL` | `true` |
+
+**After the price change (from `2024-07-06` onward — both rows retained):**
+
+| `fish_key` | `fish_id` | `name` | `list_price_gbp` | `valid_from` | `valid_to` | `is_current` |
+|---:|---|---|---:|---|---|---|
+| `5` | `F05` | `Carp` | `35.00` | `2024-01-01` | `2024-07-05` | `false` |
+| `11` | `F05` | `Carp` | `15.00` | `2024-07-06` | `NULL` | `true` |
+
+**How the update works:**
+1. **Expire the old row (`fish_key = 5`):** Set `valid_to = '2024-07-05'` (inclusive, per `DATA_DICTIONARY.md`) and `is_current = false`. Its surrogate key remains unchanged so historical sales stay tied to £35.00.
+2. **Insert the new row (`fish_key = 11`):** Assign a new surrogate key with the same natural key `F05`, `list_price_gbp = 15.00`, `valid_from = '2024-07-06'`, `valid_to = NULL`, and `is_current = true`.
+3. **No gaps or overlaps:** `2024-07-05` closes the day before `2024-07-06` opens.
+
+**Joining `fact_sales` across the boundary:**
+Join on `fish_id` and `order_date BETWEEN valid_from AND COALESCE(valid_to, DATE '9999-12-31')`:
+* A Carp order on **`2024-07-05`** resolves to **`fish_key = 5`** (`list_price_gbp = 35.00`).
+* A Carp order on **`2024-07-06`** resolves to **`fish_key = 11`** (`list_price_gbp = 15.00`).
+* When aggregating total Carp revenue across the full year in BI, group by **`fish_id` or `name`** (not `fish_key`), otherwise Carp splits into two rows (and Salmon `F07` into three).
+
+> **Open check:** Audit which of the 899 resolved customers actually changed `delivery_address` or `postcode` over time in `fish_market_sales.csv` before building `dim_customer`.
+
+# old notes ignore below here ----------------------------------------------------------
 
 ┌──────────────────┬─────────────┬───────────────────────┬───┬───────┬─────────────────┐
 │   column_name    │ column_type │          min          │ … │ count │ null_percentage │

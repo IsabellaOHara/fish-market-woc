@@ -12,3 +12,56 @@
 - Why: I work on HMCTS and that's the platform they use so I want to get more familiar with it
 - Consequences: must use azure stack from now on 
 
+### 002 SCDs
+## Dimension History & Slowly Changing Dimensions (SCD)
+
+Only **`dim_customer`** and **`dim_fish`** require historical tracking (**SCD Type 2**). The remaining dimensions do not carry meaningful historical state in this dataset and remain Type 0 or Type 1.
+
+### SCD Decision Matrix
+
+| Dimension | Attribute(s) | SCD Type | Rationale |
+|---|---|---|---|
+| **`dim_customer`** | `delivery_address`, `postcode` | **Type 2** | `DATA_DICTIONARY.md` specifies these as the address *at the time of the order*. Overwriting them (Type 1) would reassign past orders to a customer's new neighbourhood and distort regional or delivery analysis. |
+| **`dim_customer`** | `name`, `email`, `phone` *(typos/normalisation)* | **Type 1** | Standardising whitespace/casing or fixing a misspelled name should not split a customer's history into separate versions. |
+| **`dim_fish`** | `list_price_gbp` | **Type 2** | `price_list.json` contains **19 historical rows across 10 fish** (7 species changed once, Salmon changed twice, Tuna and Marlin stayed at £100). Overwriting prices (Type 1) would break historical comparisons between checkout `unit_price_gbp` and the official list price on that date. |
+| **`dim_fish`** | `name`, `category`, `origin`, `unit`, `msc_certified` | **Type 1** *(Type 2 if `msc_certified` ever changes)* | Static reference metadata from `fish_catalogue.json`; fix typos in place. If sustainability certification ever changes in future, switch `msc_certified` to Type 2 so historical MSC revenue share stays accurate. |
+| **`dim_store`** | `store_name`, `area`, `postcode_district`, `opened_on` | **Type 1** | 3 fixed stores (`S01`–`S03`) with no history file; minor renames or corrections overwrite in place. |
+| **`dim_channel`** | `channel` | **Type 1** | Small conformed enum (`Walk-in`, `Online`, `Phone`). |
+| **`dim_payment_method`** | `payment_method` | **Type 1** | Small conformed enum (`Card`, `Cash`, `Invoice`). |
+| **`dim_date`** | All calendar columns | **Type 0 (Static)** | Calendar attributes for `2024-01-01` to `2025-12-31` (731 days, including leap day in 2024) never change. |
+
+### Key Edge Cases for SCD Type 2
+
+* **`dim_customer` — ignore `NULL` addresses:** Walk-in orders always have `NULL` for `delivery_address` and `postcode`. Do not trigger a new Type 2 row when an online customer makes an in-store purchase, or you will generate spurious "moved to `NULL`" history rows.
+* **`dim_customer` — prevent `fact_reviews` fan-out:** Because a customer can have multiple `customer_key` rows sharing the same `email_sha256`, `fact_reviews` must join on date (`posted_at::DATE BETWEEN valid_from AND COALESCE(valid_to, DATE '9999-12-31')`) or explicitly filter to `is_current = true`. Joining on `email_sha256` alone duplicates reviews for customers who moved.
+* **`dim_fish` — keep `fact_sales.unit_price_gbp` alongside `list_price_gbp`:** `fact_sales.unit_price_gbp` records what the till *actually charged*, while `dim_fish.list_price_gbp` records what `price_list.json` *said it should cost* on that date. Keeping both enables price-discrepancy auditing.
+
+### Example: Carp (`F05`) Price Change on 6 July 2024 in `dim_fish`
+
+Using the dates and prices from `price_list.json` (`fish_key` integers below are **illustrative** surrogate keys; `category`, `origin`, `unit`, and `msc_certified` from `fish_catalogue.json` are copied identically onto both rows):
+
+**Before the price change (as of `2024-07-05`):**
+
+| `fish_key` | `fish_id` | `name` | `list_price_gbp` | `valid_from` | `valid_to` | `is_current` |
+|---:|---|---|---:|---|---|---|
+| `5` | `F05` | `Carp` | `35.00` | `2024-01-01` | `NULL` | `true` |
+
+**After the price change (from `2024-07-06` onward — both rows retained):**
+
+| `fish_key` | `fish_id` | `name` | `list_price_gbp` | `valid_from` | `valid_to` | `is_current` |
+|---:|---|---|---:|---|---|---|
+| `5` | `F05` | `Carp` | `35.00` | `2024-01-01` | `2024-07-05` | `false` |
+| `11` | `F05` | `Carp` | `15.00` | `2024-07-06` | `NULL` | `true` |
+
+**How the update works:**
+1. **Expire the old row (`fish_key = 5`):** Set `valid_to = '2024-07-05'` (inclusive, per `DATA_DICTIONARY.md`) and `is_current = false`. Its surrogate key remains unchanged so historical sales stay tied to £35.00.
+2. **Insert the new row (`fish_key = 11`):** Assign a new surrogate key with the same natural key `F05`, `list_price_gbp = 15.00`, `valid_from = '2024-07-06'`, `valid_to = NULL`, and `is_current = true`.
+3. **No gaps or overlaps:** `2024-07-05` closes the day before `2024-07-06` opens.
+
+**Joining `fact_sales` across the boundary:**
+Join on `fish_id` and `order_date BETWEEN valid_from AND COALESCE(valid_to, DATE '9999-12-31')`:
+* A Carp order on **`2024-07-05`** resolves to **`fish_key = 5`** (`list_price_gbp = 35.00`).
+* A Carp order on **`2024-07-06`** resolves to **`fish_key = 11`** (`list_price_gbp = 15.00`).
+* When aggregating total Carp revenue across the full year in BI, group by **`fish_id` or `name`** (not `fish_key`), otherwise Carp splits into two rows (and Salmon `F07` into three).
+
+> **Open check:** Audit which of the 899 resolved customers actually changed `delivery_address` or `postcode` over time in `fish_market_sales.csv` before building `dim_customer`.
