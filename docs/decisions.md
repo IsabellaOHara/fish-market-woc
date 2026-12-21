@@ -65,3 +65,56 @@ Join on `fish_id` and `order_date BETWEEN valid_from AND COALESCE(valid_to, DATE
 * When aggregating total Carp revenue across the full year in BI, group by **`fish_id` or `name`** (not `fish_key`), otherwise Carp splits into two rows (and Salmon `F07` into three).
 
 > **Open check:** Audit which of the 899 resolved customers actually changed `delivery_address` or `postcode` over time in `fish_market_sales.csv` before building `dim_customer`.
+
+### 003 Bronze Layer Design & Decision Record
+
+## Purpose
+Land every file and API source in Bronze unchanged, with full traceability (source name, checksum, batch ID, ingestion timestamp), reliable retry/watermark handling, and idempotent re-runs so downstream layers never need to re-read source systems.
+
+## Directory Layout (`lake/bronze/`)
+
+Stored under `lake/` because `.gitignore` excludes `lake/` from version control while keeping documentation and scripts in Git.
+
+```text
+lake/bronze/
+├── files/
+│   ├── fish_market_sales/
+│   │   └── ingest_date=YYYY-MM-DD/
+│   │       └── <batch_id>/
+│   │           ├── fish_market_sales.csv          # exact unmodified copy
+│   │           └── fish_market_sales.meta.json    # sidecar load metadata
+│   ├── stores/
+│   │   └── ingest_date=YYYY-MM-DD/<batch_id>/
+│   ├── fish_catalogue/
+│   │   └── ingest_date=YYYY-MM-DD/<batch_id>/
+│   └── price_list/
+│       └── ingest_date=YYYY-MM-DD/<batch_id>/
+├── api/
+│   ├── fish/
+│   │   └── ingest_date=YYYY-MM-DD/
+│   │       └── <batch_id>/
+│   │           ├── response.json                  # exact API payload
+│   │           └── response.meta.json
+│   ├── prices/
+│   │   └── ingest_date=YYYY-MM-DD/<batch_id>/
+│   └── reviews/
+│       └── ingest_date=YYYY-MM-DD/
+│           └── <batch_id>/
+│               ├── reviews.jsonl                  # 1 unmodified review JSON per line
+│               └── reviews.meta.json
+└── _meta/
+    ├── file_checksums.json                        # seen SHA-256 hashes per file/snapshot API
+    ├── watermarks.json                            # latest committed posted_at for /reviews
+    └── run_reports/
+        └── <batch_id>.json                        # per-run counts, retries, duration, status
+
+## Key Design Decisions
+
+| Decision | Choice | Rationale |
+|---|---|---|
+| **Storage path** | `lake/bronze/<kind>/<source>/ingest_date=YYYY-MM-DD/<batch_id>/` | Matches repo `.gitignore` (`lake/`); Hive-style `ingest_date=` partitioning works natively with DuckDB; `<batch_id>/` subfolder keeps exact original filenames without overwriting earlier versions if a file changes twice on the same day. |
+| **Raw fidelity + metadata** | Unmodified file/payload + `.meta.json` sidecar | Guarantees Bronze never alters quoting, encoding, types, or dirty rows (CSV stays CSV, JSON stays JSON), while recording `source_name`, `source_file`/`url`, `sha256`, `byte_size`, `record_count`, `ingested_at` (UTC), and `batch_id`. |
+| **Tool choice** | Python stdlib + `requests` (already installed) | Minimal local footprint, explicit per-retry logging for HTTP 503s, and full control over atomic writes and watermark commit timing. Alternatives considered: `tenacity` (cleaner retry decorator for larger projects) or `dlt` / Airbyte (declarative connectors; potential stretch comparison). |
+| **Atomic writes** | Write to `.<name>.tmp`, then `Path.replace()` | Prevents half-written files or corrupted state JSON if a run crashes mid-write. |
+| **Idempotency** | SHA-256 checksum skipping for files and snapshot APIs (`/fish`, `/prices`); watermark + key-safe design for `/reviews` | Running ingestion twice produces zero duplicate copies or rows. Changed files land in a new `<batch_id>/` folder so history is preserved (useful for schema-change testing). |
+| **Watermark safety (`/reviews`)** | Store latest `posted_at` in `_meta/watermarks.json`, updated **only after** all pages land on disk | If a run fails halfway through pagination, the watermark does not advance and the next run safely re-fetches from the last committed watermark. Note: `mock_api.py` filters `posted_at > since` strictly, so deduplicating `reviews.jsonl` on `review_id` remains a Silver safety net in case of same-timestamp boundaries. |
