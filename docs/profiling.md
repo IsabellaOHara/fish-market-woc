@@ -85,6 +85,36 @@ While repeated `Order ID`s are largely legitimate multi-item orders (9,631 disti
 * **`Delivery Address` & `Postcode` Nulls (9,358 rows / 55.03%):** Confirmed as expected behavior. All 9,358 nulls belong to Walk-in/Store channels (`8,636 + 247 + 241 + 234 = 9,358`), while Online and Phone orders have 0 missing addresses.
 * **Numeric Cast Check:** `Quantity` and `Line Total` have 0 non-numeric values (all rows cast cleanly to `DOUBLE`).
 
+---
+
+## Business Entities & Modelling Notes
+
+### Identified Entities
+
+| Entity | Natural Key | Attributes | Source |
+|---|---|---|---|
+| **Store** | `store_id` (`S01`–`S03`) *(alternate key: `store_name`)* | `store_id`, `store_name`, `area`, `postcode_district`, `opened_on` | `stores.csv` *(joined to `fish_market_sales.csv` on `Store = store_name`)* |
+| **Fish (Product)** | `fish_id` (`F01`–`F10`) *(alternate key: `name`)* | `fish_id`, `name`, `category`, `origin`, `unit`, `msc_certified` | `fish_catalogue.json` *(joined to `fish_market_sales.csv` on standardized `Fish = name`)* |
+| **Fish Price (Price History)** | Composite: `(fish_id, valid_from)` | `fish_id` (FK → Fish), `price_gbp`, `valid_from`, `valid_to` | `price_list.json` |
+| **Customer** | *None reliable* (`Email` has 2.98% nulls, `Phone` has 2.02% nulls, `Customer Name` is not unique — requires a surrogate key) | `customer_name`, `email`, `phone`, `delivery_address`, `postcode` | `fish_market_sales.csv` |
+| **Order** | `order_id` (`FM-000001`, etc.) | `order_id`, `order_date`, `sales_channel`, `payment_method`, `notes`, `customer_id` (FK → Customer), `store_id` (FK → Store) | `fish_market_sales.csv` |
+| **Order Line** | Composite: `(order_id, fish_id)` *(after deduplicating the 101 exact duplicate rows; use a surrogate `order_line_id` if the same fish can legitimately appear twice on one order)* | `order_id` (FK → Order), `fish_id` (FK → Fish), `quantity`, `unit_price` *(price at time of sale)*, `discount`, `line_total` | `fish_market_sales.csv` |
+
+### Key Modelling Decisions
+* **Optional Lookup Entities:** `Sales Channel` (`Walk-in`, `Online`, `Phone`) and `Payment Method` (3 values) can either remain constrained attributes/enums on `Order` or be broken out into small lookup tables.
+* **Redundant Columns to Drop:** `fish` in `price_list.json` is redundant once linked to `Fish` via `fish_id`.
+* **Preserving Historical Transaction Prices:** Even though `Fish Price` tracks historical pricing (`valid_from` / `valid_to`), keeping `unit_price` on `Order Line` preserves the exact price charged at the time of sale and allows cross-validation against `price_list.json` using `order_date BETWEEN valid_from AND valid_to`.
+* Model can be found in schema.md
+
+### SCHEMA Decisions
+Why This Satisfies 3NF
+* 1NF (Atomic values, no repeating groups): Multi-item orders are split into ORDERS (header) and ORDER_LINE (items), and each column holds a single typed value (no £ signs, % strings, or mixed date formats).
+* 2NF (No partial dependencies): Attributes that depend only on the fish (category, origin, unit, msc_certified), store (area, postcode_district, opened_on), or customer (email, phone, delivery_address, postcode) are moved out of ORDER_LINE into their own tables.
+* 3NF (No transitive or derived dependencies):
+    * line_total is omitted from ORDER_LINE because it is derived from quantity * unit_price * (1 - discount_pct)—storing it in the raw spreadsheet is what allowed the 10x calculation bug to happen.
+    * unit_price stays on ORDER_LINE to record the exact price charged at checkout, while FISH_PRICE manages the official price schedule over time.
+    * ORDERS is named plural to avoid clashing with the SQL ORDER keyword.
+
 ### old notes ignore below here ----------------------------------------------------------
 
 ┌──────────────────┬─────────────┬───────────────────────┬───┬───────┬─────────────────┐
