@@ -36,3 +36,8 @@ metastore_db/
 .DS_Store
 .idea/
 .vscode/
+
+# dbt local build artifacts
+dbt/target/
+dbt/dbt_packages/
+dbt/logs/

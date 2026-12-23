@@ -1,0 +1,26 @@
+version: 2
+
+sources:
+  - name: bronze
+    description: "Immutable raw Bronze landings under lake/bronze/ (Module 4)."
+    tables:
+      - name: fish_market_sales
+        description: "Raw sales spreadsheet CSVs (all columns read as VARCHAR)."
+        meta:
+          external_location: "read_csv('../lake/bronze/files/fish_market_sales/ingest_date=*/*/fish_market_sales.csv', all_varchar = true, header = true, hive_partitioning = false, filename = true)"
+      - name: stores
+        description: "Reference stores CSV."
+        meta:
+          external_location: "read_csv('../lake/bronze/files/stores/ingest_date=*/*/stores.csv', header = true, hive_partitioning = false, filename = true)"
+      - name: fish_catalogue
+        description: "Canonical fish catalogue JSON."
+        meta:
+          external_location: "read_json_auto('../lake/bronze/files/fish_catalogue/ingest_date=*/*/fish_catalogue.json', filename = true)"
+      - name: price_list
+        description: "Official historical fish price list JSON."
+        meta:
+          external_location: "read_json_auto('../lake/bronze/files/price_list/ingest_date=*/*/price_list.json', filename = true)"
+      - name: reviews
+        description: "Incremental customer review JSONL batches from /reviews API."
+        meta:
+          external_location: "read_json_auto('../lake/bronze/api/reviews/ingest_date=*/*/reviews.jsonl', union_by_name = true, filename = true)"

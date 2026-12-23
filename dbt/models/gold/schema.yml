@@ -1,0 +1,397 @@
+version: 2
+
+models:
+  - name: dim_date
+    description: "Static calendar spine covering 2024-01-01 to 2025-12-31 (731 days) plus sentinel row -1 (Unknown)."
+    columns:
+      - name: date_key
+        description: "Surrogate integer key in YYYYMMDD format (-1 for Unknown)."
+        data_tests: [not_null, unique]
+      - name: date
+        description: "Calendar date (NULL for sentinel row -1)."
+      - name: day_of_week
+        description: "ISO day of week (1=Monday through 7=Sunday)."
+      - name: day_name
+        description: "Full weekday name (e.g., Monday)."
+        data_tests: [not_null]
+      - name: is_weekend
+        description: "True for Saturday and Sunday."
+      - name: iso_week
+        description: "ISO 8601 week number (1-53)."
+      - name: iso_year
+        description: "ISO 8601 week-based year paired with iso_week."
+      - name: iso_year_week
+        description: "Sortable ISO year-week label (e.g., 2025-W01)."
+        data_tests: [not_null]
+      - name: week_start_date
+        description: "Monday starting the ISO week."
+      - name: month
+        description: "Calendar month number (1-12)."
+      - name: month_name
+        description: "Full month name (e.g., January)."
+        data_tests: [not_null]
+      - name: quarter
+        description: "Calendar quarter (1-4)."
+      - name: year
+        description: "Calendar year."
+
+  - name: dim_store
+    description: "Store dimension (Type 1) sourced from stores.csv, plus sentinel row -1 (Unknown)."
+    columns:
+      - name: store_key
+        description: "Surrogate integer primary key (-1 for Unknown)."
+        data_tests: [not_null, unique]
+      - name: store_id
+        description: "Natural store identifier (S01-S03)."
+        data_tests: [not_null, unique]
+      - name: store_name
+        description: "Store display name."
+        data_tests: [not_null]
+      - name: area
+        description: "London neighbourhood where the store operates."
+        data_tests: [not_null]
+      - name: postcode_district
+        description: "UK postcode district (e.g., N19)."
+        data_tests: [not_null]
+      - name: opened_on
+        description: "Date the store opened (NULL for Unknown)."
+
+  - name: dim_channel
+    description: "Sales channel dimension (Type 1): walk_in, online, phone, plus sentinel row -1 (Unknown)."
+    columns:
+      - name: channel_key
+        description: "Surrogate integer primary key (-1 for Unknown)."
+        data_tests: [not_null, unique]
+      - name: channel
+        description: "Canonical lowercase channel code."
+        data_tests:
+          - not_null
+          - unique
+          - accepted_values:
+              arguments:
+                values: ['walk_in', 'online', 'phone']
+              config:
+                where: "channel_key <> -1"
+
+  - name: dim_payment_method
+    description: "Payment method dimension (Type 1): Card, Cash, Invoice, plus sentinel row -1 (Unknown)."
+    columns:
+      - name: payment_method_key
+        description: "Surrogate integer primary key (-1 for Unknown)."
+        data_tests: [not_null, unique]
+      - name: payment_method
+        description: "Canonical payment method label."
+        data_tests:
+          - not_null
+          - unique
+          - accepted_values:
+              arguments:
+                values: ['Card', 'Cash', 'Invoice']
+              config:
+                where: "payment_method_key <> -1"
+
+  - name: dim_fish
+    description: "SCD Type 2 fish product dimension combining fish_catalogue.json with historical prices from price_list.json, plus sentinel row -1."
+    columns:
+      - name: fish_key
+        description: "Surrogate integer primary key identifying a fish + price-validity version (-1 for Unknown)."
+        data_tests: [not_null, unique]
+      - name: fish_id
+        description: "Business key from fish_catalogue.json (F01-F10)."
+        data_tests: [not_null]
+      - name: name
+        description: "Canonical fish name."
+        data_tests: [not_null]
+      - name: category
+        description: "Fish category (Oily, White, Freshwater)."
+        data_tests: [not_null]
+      - name: origin
+        description: "Source region or farming origin."
+        data_tests: [not_null]
+      - name: unit
+        description: "Sale unit (whole fish, fillet pack, pack of 6)."
+        data_tests: [not_null]
+      - name: msc_certified
+        description: "Marine Stewardship Council sustainability certification flag."
+      - name: list_price_gbp
+        description: "Official list price per unit in GBP during [valid_from, valid_to]."
+      - name: valid_from
+        description: "Inclusive start date of this price version."
+      - name: valid_to
+        description: "Inclusive end date of this price version (NULL for current price)."
+      - name: is_current
+        description: "True for the currently active price row."
+        data_tests: [not_null]
+
+  - name: dim_customer
+    description: "SCD Type 2 customer dimension tracking delivery_address and postcode changes (ignoring NULL walk-in addresses), plus sentinel row -1."
+    columns:
+      - name: customer_key
+        description: "Surrogate integer primary key identifying a customer + address-validity version (-1 for Unknown)."
+        data_tests: [not_null, unique]
+      - name: customer_id
+        description: "Persistent customer business key (C-<12 hex>) derived in Silver."
+        data_tests: [not_null]
+      - name: name
+        description: "Latest observed customer display name."
+        data_tests: [not_null]
+      - name: email
+        description: "Normalised lowercase email address (NULL if never supplied)."
+      - name: email_sha256
+        description: "SHA-256 hex digest of normalised email; links to fact_reviews via reviews.customer_ref."
+      - name: phone
+        description: "Normalised 11-digit UK phone number (NULL if never supplied)."
+      - name: delivery_address
+        description: "Delivery street address active during [valid_from, valid_to] (NULL for walk-in-only customers)."
+      - name: postcode
+        description: "Compact uppercase UK postcode active during [valid_from, valid_to]."
+      - name: valid_from
+        description: "Inclusive start date of this address version (first version starts on customer's first_order_date)."
+      - name: valid_to
+        description: "Inclusive end date of this address version (NULL for current address)."
+      - name: is_current
+        description: "True for the customer's latest address version."
+        data_tests: [not_null]
+
+  - name: fact_sales
+    description: "Sales order line fact table (1 row per fish species per order, deduplicated; refunds retained with is_refund = true)."
+    columns:
+      - name: order_id
+        description: "Degenerate order identifier (FM-######)."
+        data_tests: [not_null]
+      - name: order_date_key
+        description: "Foreign key to dim_date.date_key."
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_date')
+                field: date_key
+      - name: customer_key
+        description: "Foreign key to SCD2 dim_customer.customer_key valid on the order date (-1 if unresolved)."
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_customer')
+                field: customer_key
+      - name: fish_key
+        description: "Foreign key to SCD2 dim_fish.fish_key valid on the order date."
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_fish')
+                field: fish_key
+      - name: store_key
+        description: "Foreign key to dim_store.store_key."
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_store')
+                field: store_key
+      - name: channel_key
+        description: "Foreign key to dim_channel.channel_key."
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_channel')
+                field: channel_key
+      - name: payment_method_key
+        description: "Foreign key to dim_payment_method.payment_method_key."
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_payment_method')
+                field: payment_method_key
+      - name: quantity
+        description: "Additive unit count (negative on refunds)."
+        data_tests: [not_null]
+      - name: unit_price_gbp
+        description: "Non-additive actual checkout price per unit in GBP."
+        data_tests: [not_null]
+      - name: discount_pct
+        description: "Non-additive discount fraction (0.0000 to 1.0000)."
+        data_tests: [not_null]
+      - name: gross_amount_gbp
+        description: "Additive gross amount before discount: ROUND(quantity * unit_price_gbp, 2)."
+        data_tests: [not_null]
+      - name: discount_amount_gbp
+        description: "Additive discount amount: ROUND(gross_amount_gbp * discount_pct, 2)."
+        data_tests: [not_null]
+      - name: line_total_gbp
+        description: "Additive net line total recomputed in Silver: gross_amount_gbp - discount_amount_gbp."
+        data_tests: [not_null]
+      - name: is_refund
+        description: "True when quantity < 0."
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [true, false]
+                quote: false
+      - name: price_matches_list
+        description: "True when checkout unit_price_gbp equals dim_fish.list_price_gbp on the order date."
+        data_tests: [not_null]
+      - name: raw_line_total_matches
+        description: "True when raw Bronze Line Total matched recomputed line_total_gbp within 0.01 GBP."
+        data_tests: [not_null]
+
+  - name: fact_reviews
+    description: "Customer review fact table (1 row per review), linked to dim_customer via SHA-256 email hash."
+    columns:
+      - name: review_id
+        description: "Unique review identifier."
+        data_tests: [not_null, unique]
+      - name: posted_date_key
+        description: "Foreign key to dim_date.date_key."
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_date')
+                field: date_key
+      - name: customer_key
+        description: "Foreign key to dim_customer.customer_key (-1 if hash unmatched)."
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_customer')
+                field: customer_key
+      - name: fish_key
+        description: "Foreign key to dim_fish.fish_key (-1 if no fish specified)."
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_fish')
+                field: fish_key
+      - name: rating
+        description: "Non-additive star rating (1 to 5)."
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [1, 2, 3, 4, 5]
+                quote: false
+      - name: likes
+        description: "Additive helpful-like count."
+        data_tests: [not_null]
+      - name: has_photo
+        description: "True when the review included a photo attachment."
+        data_tests: [not_null]
+      - name: sentiment_score
+        description: "Nullable placeholder for future NLP sentiment enrichment (Module 13)."
+
+  - name: q1_weekly_sales
+    description: "Gold answer for Question 1: weekly orders, units, gross/discount/net GBP sales, and refund counts by ISO week."
+    columns:
+      - name: iso_year_week
+        description: "Sortable ISO year-week key (YYYY-Www)."
+        data_tests: [not_null, unique]
+      - name: week_start_date
+        description: "Monday starting the ISO week."
+        data_tests: [not_null]
+      - name: order_count
+        description: "Distinct orders placed in the ISO week."
+      - name: line_count
+        description: "Sales order lines in the ISO week."
+      - name: net_units
+        description: "Total net units sold (after refunds)."
+      - name: gross_sales_gbp
+        description: "Gross GBP sales before discounts."
+      - name: discount_gbp
+        description: "Total discount GBP applied."
+      - name: net_sales_gbp
+        description: "Net GBP sales after discounts and refunds."
+      - name: refund_lines
+        description: "Number of refund lines in the ISO week."
+
+  - name: q2_carp_price_cut
+    description: "Gold answer for Question 2: Carp (F05) performance before vs. after the 2024-07-06 price cut (35.00 to 15.00 GBP)."
+    columns:
+      - name: period
+        description: "Before-cut or after-cut window label."
+        data_tests: [not_null, unique]
+      - name: period_start
+        description: "First order date observed in the period."
+      - name: period_end
+        description: "Last order date observed in the period."
+      - name: calendar_days
+        description: "Inclusive day span between period_start and period_end."
+      - name: avg_list_price_gbp
+        description: "Average official list price during the period."
+      - name: avg_checkout_price_gbp
+        description: "Average actual checkout price during the period."
+      - name: orders
+        description: "Distinct orders containing Carp."
+      - name: net_units
+        description: "Total net Carp units sold."
+      - name: net_revenue_gbp
+        description: "Total net Carp revenue in GBP."
+      - name: avg_units_per_day
+        description: "Average net Carp units sold per calendar day."
+      - name: avg_revenue_per_day
+        description: "Average net Carp revenue per calendar day in GBP."
+
+  - name: q3_top_20_customers
+    description: "Gold answer for Question 3: top 20 identified customers ranked by lifetime net expenditure (rolled up across SCD2 versions)."
+    columns:
+      - name: spend_rank
+        description: "Rank from 1 (highest net spend) to 20."
+        data_tests: [not_null, unique]
+      - name: customer_id
+        description: "Persistent customer business key."
+        data_tests: [not_null, unique]
+      - name: customer_name
+        description: "Customer's current display name."
+      - name: email
+        description: "Customer's current email (NULL if none on record)."
+      - name: orders
+        description: "Distinct orders placed."
+      - name: net_units
+        description: "Total net units purchased."
+      - name: gross_spend_gbp
+        description: "Total gross spend before discounts."
+      - name: discount_gbp
+        description: "Total discounts received."
+      - name: net_spend_gbp
+        description: "Total net expenditure in GBP."
+      - name: scd2_versions_used
+        description: "Distinct dim_customer SCD2 surrogate keys joined across this customer's orders."
+
+  - name: q4_customer_address_at_order
+    description: "Gold answer for Question 4: customer delivery address valid at the time of each order compared to their current address."
+    columns:
+      - name: order_id
+        description: "Order reference."
+        data_tests: [not_null]
+      - name: order_date
+        description: "Order calendar date."
+        data_tests: [not_null]
+      - name: channel
+        description: "Canonical order channel (walk_in, online, phone)."
+        data_tests: [not_null]
+      - name: customer_id
+        description: "Customer business key (UNKNOWN for sentinel -1)."
+        data_tests: [not_null]
+      - name: customer_name
+        description: "Customer display name."
+      - name: scd2_customer_key
+        description: "Point-in-time dim_customer.customer_key matched on order_date."
+        data_tests: [not_null]
+      - name: address_at_order
+        description: "Customer address on record at the time of the order (NULL for walk-in-only customers)."
+      - name: postcode_at_order
+        description: "Customer postcode on record at the time of the order."
+      - name: current_delivery_address
+        description: "Customer's current delivery address."
+      - name: current_postcode
+        description: "Customer's current postcode."
+      - name: address_changed_since_order
+        description: "True when address/postcode at order differs from the customer's current address."
+        data_tests: [not_null]
