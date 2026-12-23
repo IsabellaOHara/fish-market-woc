@@ -143,3 +143,17 @@ Stored locally under `lake/` (excluded from Git via `.gitignore`). Mirrors objec
   - **Full local feature coverage:** Supports ACID commits, `UPDATE` / `MERGE`, history logs, versioned time travel, and schema evolution without Spark or a JVM.
   - **Multi-engine reads:** DuckDB's `delta` extension reads local Delta tables (including time travel via `version => N` and `ATTACH ... (TYPE delta)`), enabling cross-engine verification alongside Python `deltalake`.
 - **Trade-offs to note:** DuckDB's `delta` extension focuses on reads, time travel, and blind inserts rather than `UPDATE`/`DELETE`/`MERGE`, so writes/mutations run through Python `deltalake`. In an AWS-centric environment (Athena/Glue) or multi-vendor catalog setup, Iceberg would warrant revisiting.
+
+### 
+
+Option	Latest Version	Local Runtime	Fit with Your .venv (dbt-core 1.12.8, Python 3.11)
+Dagster 
+	1.13.35 (dagster-dbt 0.29.35)	d
+    agster dev (UI + daemon on port 3000)	
+     — dbt-core 1.12 support landed in 1.13.23. Native lineage graph, RetryPolicy (max_retries, delay, backoff/jitter), date partitions/backfills, and failure hooks/sensors.
+Apache Airflow	3.4.1
+	airflow standalone (SQLite, port 8080)	
+    Strongest industry name recognition, but Airflow 2 hit EOL in April 2026, Airflow 3 uses from airflow.sdk import dag, task, and Airflow constraint files commonly clash with dbt-core on shared pins like protobuf if installed in the same .venv.
+Prefect	v3 (Python 3.11+)
+	prefect server start (SQLite, port 4200)
+	Clean Python decorator UX, though less built-in table/asset lineage and partition-backfill tooling than Dagster out of the box (note: Prefect announced its acquisition of Dagster Labs in July 2026, while keeping Dagster open source under its own name and roadmap).
