@@ -107,7 +107,7 @@ lake/bronze/
     ├── watermarks.json                            # latest committed posted_at for /reviews
     └── run_reports/
         └── <batch_id>.json                        # per-run counts, retries, duration, status
-
+```
 ## Key Design Decisions
 
 | Decision | Choice | Rationale |
@@ -118,3 +118,28 @@ lake/bronze/
 | **Atomic writes** | Write to `.<name>.tmp`, then `Path.replace()` | Prevents half-written files or corrupted state JSON if a run crashes mid-write. |
 | **Idempotency** | SHA-256 checksum skipping for files and snapshot APIs (`/fish`, `/prices`); watermark + key-safe design for `/reviews` | Running ingestion twice produces zero duplicate copies or rows. Changed files land in a new `<batch_id>/` folder so history is preserved (useful for schema-change testing). |
 | **Watermark safety (`/reviews`)** | Store latest `posted_at` in `_meta/watermarks.json`, updated **only after** all pages land on disk | If a run fails halfway through pagination, the watermark does not advance and the next run safely re-fetches from the last committed watermark. Note: `mock_api.py` filters `posted_at > since` strictly, so deduplicating `reviews.jsonl` on `review_id` remains a Silver safety net in case of same-timestamp boundaries. |
+
+### 004 Lake & Lakehouse storage design
+
+## 1. Medallion Layers, Naming & Permissions
+
+Stored locally under `lake/` (excluded from Git via `.gitignore`). Mirrors object-storage container/bucket layouts in ADLS Gen2 or S3.
+
+| Layer | Folder Path | Table Naming | Storage Format | Who Can Write | Who Can Read |
+|---|---|---|---|---|---|
+| **Bronze** | `lake/bronze/` | `bronze.<source>` (raw files under `files/` and `api/`) | Original raw format (CSV, JSON, JSONL) + `.meta.json` sidecars | Ingestion pipeline only (`scripts/ingest_bronze.py`); append-only | Silver transform pipeline & data engineers |
+| **Silver** | `lake/silver/` | `silver.<entity>` (e.g., `silver.prices`, `silver.sales`) | Delta Lake (Parquet + `_delta_log/`) | Silver transform pipeline only | Gold build pipeline & data engineers |
+| **Gold** | `lake/gold/` | `gold.<fact_or_dim>` (e.g., `gold.fact_sales`, `gold.dim_fish`) | Delta Lake (Parquet + `_delta_log/`) | Gold build pipeline only | Analysts, BI tools, reporting queries (read-only) |
+
+* **Rule:** Downstream tasks read from `lake/bronze/` (not `data/`), so raw source landings remain the single entry point.
+* **Scratch space:** Temporary Module 5 benchmarks (raw Parquet copy, monthly-partitioned copy) live under `lake/_experiments/` so `silver/` and `gold/` only hold proper lakehouse tables.
+
+## 2. Table Format Decision Record: Delta Lake vs Apache Iceberg
+
+- **Decision:** **Delta Lake** (via Python `deltalake` / `delta-rs` `1.7.0`, read natively by DuckDB's `delta` extension).
+- **Alternatives considered:** Apache Iceberg (`pyiceberg` + local SQLite `SqlCatalog`).
+- **Why Delta Lake wins here:**
+  - **Already available & zero-server setup:** `deltalake 1.7.0` is pre-installed in `.venv` (`pyiceberg` is not). A Delta table is self-contained on disk as Parquet files plus a `_delta_log/` transaction log—no separate catalog DB required.
+  - **Full local feature coverage:** Supports ACID commits, `UPDATE` / `MERGE`, history logs, versioned time travel, and schema evolution without Spark or a JVM.
+  - **Multi-engine reads:** DuckDB's `delta` extension reads local Delta tables (including time travel via `version => N` and `ATTACH ... (TYPE delta)`), enabling cross-engine verification alongside Python `deltalake`.
+- **Trade-offs to note:** DuckDB's `delta` extension focuses on reads, time travel, and blind inserts rather than `UPDATE`/`DELETE`/`MERGE`, so writes/mutations run through Python `deltalake`. In an AWS-centric environment (Athena/Glue) or multi-vendor catalog setup, Iceberg would warrant revisiting.
