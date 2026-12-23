@@ -1,0 +1,8 @@
+fish_market:
+  target: dev
+  outputs:
+    dev:
+      type: duckdb
+      path: ../lake/warehouse.duckdb
+      schema: main
+      threads: 4
